@@ -352,10 +352,10 @@ run = 'tmux new-session -d -s "$(basename "{worktree_path}" | tr .: __)" -c "{wo
 
 [[hooks]]
 event = "pre_remove"
-run = 'n=$(basename "{worktree_path}" | tr .: __); [ "$(tmux display -p "#{session_name}" 2>/dev/null)" = "$n" ] || tmux kill-session -t "=$n" 2>/dev/null || true'
+run = 'n=$(basename "{worktree_path}" | tr .: __); [ -n "$TMUX_PANE" ] && [ "$(tmux display -p -t "$TMUX_PANE" "#{session_name}")" = "$n" ] || tmux kill-session -t "=$n" 2>/dev/null || true'
 ```
 
-Switch with `tmux switch-client -t =<name>` (or your session picker). The
+Switch with `tmux switch-client -t '=<name>'` (or your session picker). The
 `pre_remove` hook skips the session you're in, because killing it would kill
 `tonic rm` partway through. Detach or switch away first, or kill that session
 by hand afterwards. Built-in switching on `cd`/nav and a safe `rm` of the
