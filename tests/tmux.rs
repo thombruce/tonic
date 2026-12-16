@@ -1,7 +1,9 @@
 //! tmux mode (#125): a session per worktree, switched to by tonic's lateral
 //! moves. Driven against a real tmux server on a private socket, through a shim
-//! on PATH that logs every call and fakes `switch-client` (tests have no
-//! attached client to switch). Skipped when tmux isn't installed.
+//! on PATH that logs every call and fakes the client side (tests have no
+//! attached client): `list-clients` reports one viewer, `fake` (none once
+//! `no_client()` is called), and `switch-client` is a no-op. Skipped when tmux
+//! isn't installed.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -54,7 +56,7 @@ impl Tmux {
         std::fs::write(
             &shim,
             format!(
-                "#!/bin/sh\necho \"$*\" >> \"$TMUX_LOG\"\n[ \"$1\" = switch-client ] && exit 0\nexec {real} -S {} \"$@\"\n",
+                "#!/bin/sh\necho \"$*\" >> \"$TMUX_LOG\"\ncase \"$1\" in\n  switch-client) exit 0 ;;\n  list-clients) [ -e \"$TMUX_LOG.noclient\" ] || echo fake; exit 0 ;;\nesac\nexec {real} -S {} \"$@\"\n",
                 sock.display()
             ),
         )
@@ -105,6 +107,11 @@ impl Tmux {
         self.cmd(&["display", "-p", "-t", &format!("={name}:"), "#{pane_id}"])
     }
 
+    /// From now on, no client is viewing any session.
+    fn no_client(&self) {
+        std::fs::write(format!("{}.noclient", self.log.display()), "").unwrap();
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
@@ -148,7 +155,11 @@ fn add_inside_tmux_switches_to_a_new_session_instead_of_printing() {
     assert_eq!(stdout(&out), "", "a switch prints no path to cd to");
     // named after the worktree dir, `.` sanitized; found by its start dir
     assert!(t.has_session_at("repo-feat-v1_2", &t.s.wt("feat/v1.2")));
-    assert!(t.log().contains("switch-client -t $"), "{}", t.log());
+    assert!(
+        t.log().contains("switch-client -c fake -t $"),
+        "{}",
+        t.log()
+    );
 
     // arriving again reuses it, even under another name (found by dir)
     t.cmd(&["rename-session", "-t", "=repo-feat-v1_2", "renamed"]);
@@ -240,6 +251,8 @@ fn rm_whose_branch_delete_fails_keeps_your_own_session() {
     let out = t.run(&t.s.wt("feat"), &["rm", "-d", "feat"], Some(&pane));
     assert!(!out.status.success());
     assert!(!t.s.wt("feat").exists(), "the worktree itself was removed");
+    // the pane still gets its way out of the deleted dir
+    assert_eq!(stdout(&out).trim(), t.s.repo.to_str().unwrap());
     // the other session went; ours stays (no switch), so you see the error
     let names: Vec<String> = t
         .sessions()
@@ -263,4 +276,15 @@ fn inside_tmux_without_a_pane_id_neither_switches_nor_kills() {
         t.sessions().iter().any(|s| s.starts_with("repo-feat ")),
         "can't tell which is ours, so none killed"
     );
+}
+
+#[test]
+fn a_session_nobody_is_viewing_moves_no_client() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.no_client();
+    let pane = t.cmd(&["display", "-p", "-t", "=keepalive:", "#{pane_id}"]);
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(&pane));
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    assert!(!t.log().contains("switch-client"), "{}", t.log());
 }
