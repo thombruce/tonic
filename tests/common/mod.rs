@@ -136,13 +136,17 @@ impl Scratch {
         cmd.output().unwrap()
     }
 
-    /// Point HOME / XDG_CONFIG_HOME at the tempdir so neither git's global config
+    /// Point HOME / XDG_CONFIG_HOME at the tempdir (and drop any tmux session
+    /// tonic would otherwise inherit) so neither git's global config
     /// nor tonic's `~/.config/tonic/config.toml` (which could override
     /// `worktree_path` and break `wt()`) leaks in — the harness runs identically
     /// regardless of who runs it. (macOS ignores XDG, so HOME covers it there.)
     fn isolate(&self, cmd: &mut Command) {
         cmd.env("HOME", &self.root)
-            .env("XDG_CONFIG_HOME", self.root.join(".config"));
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            // running `cargo test` inside tmux mustn't put tonic "in tmux"
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE");
     }
 
     /// A path under the repo's parent dir (where siblings live).

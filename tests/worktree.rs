@@ -218,3 +218,93 @@ fn rm_of_the_current_worktree_prints_a_fallback_path() {
         "fallback should be the main worktree:\n{path}"
     );
 }
+
+#[test]
+fn shell_wrapper_cds_out_even_when_rm_fails_after_removing() {
+    // `rm -d` removes the worktree, then git refuses to delete the unmerged
+    // branch: the wrapper must still cd out of the deleted dir, and keep the
+    // failing exit status.
+    let s = Scratch::new();
+    s.tonic(&["add", "-b", "feat"]);
+    s.commit_in(&s.wt("feat"), "f1");
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_tonic"))
+        .parent()
+        .unwrap();
+    for shell in ["bash", "zsh"] {
+        if std::process::Command::new(shell)
+            .arg("-c")
+            .arg("true")
+            .output()
+            .is_err()
+        {
+            continue; // not installed
+        }
+        if !s.wt("feat").exists() {
+            s.tonic(&["add", "feat"]);
+        }
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!(
+                "eval \"$(tonic shell-init {shell})\"; tonic rm -d feat; echo \"rc=$? pwd=$PWD\""
+            ))
+            .current_dir(s.wt("feat"))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("HOME", s.root_join(""))
+            .env("XDG_CONFIG_HOME", s.root_join(".config"))
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .unwrap();
+        let o = stdout(&out);
+        assert!(o.contains("rc=1 "), "{shell}: {o}{}", stderr(&out));
+        assert!(
+            o.contains(&format!(
+                "pwd={}\n",
+                // tonic prints git's real path (/private/var/… on macOS)
+                std::fs::canonicalize(&s.repo).unwrap().display()
+            )),
+            "{shell}: {o}"
+        );
+    }
+}
+
+#[test]
+fn shell_wrapper_fails_when_the_cd_fails() {
+    // tonic printing a path the cd can't reach (here a stub on PATH) must fail
+    // the call, so `tonic cd x && make` doesn't run in the wrong dir.
+    let s = Scratch::new();
+    let stub = s.root_join("stub");
+    std::fs::create_dir(&stub).unwrap();
+    std::fs::write(stub.join("tonic"), "#!/bin/sh\necho /nonexistent/dir\n").unwrap();
+    std::fs::set_permissions(
+        stub.join("tonic"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    for shell in ["bash", "zsh"] {
+        if std::process::Command::new(shell)
+            .arg("-c")
+            .arg("true")
+            .output()
+            .is_err()
+        {
+            continue; // not installed
+        }
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!(
+                "eval \"$({} shell-init {shell})\"; PATH={}:$PATH; tonic cd x && echo RAN; echo rc=$?",
+                env!("CARGO_BIN_EXE_tonic"),
+                stub.display()
+            ))
+            .current_dir(&s.repo)
+            .env("HOME", s.root_join(""))
+            .output()
+            .unwrap();
+        let o = stdout(&out);
+        assert!(!o.contains("RAN") && !o.contains("rc=0"), "{shell}: {o}");
+    }
+}

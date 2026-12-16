@@ -9,6 +9,23 @@ Releases before 0.4.0 are described in the
 
 ## [Unreleased]
 
+### Added
+
+**tmux mode** (`tmux = true`): a tmux session per worktree (#125).
+- Inside tmux, `add`, `cd`, `checkout`, `add --pr` and the stack-navigation
+  commands switch to the worktree's session instead of `cd`ing, creating it on
+  first visit.
+- `rm` kills the worktree's session. Removing the one you're in switches you to
+  the parent or trunk worktree's session first.
+- A worktree's session is found by the folder it started in, not its name.
+
+### Fixed
+
+- `tonic rm -d` from inside the worktree being removed no longer leaves you in
+  the deleted folder when git refuses to delete an unmerged branch: the shell
+  integration now `cd`s you out and still reports the error. Re-run
+  `tonic shell-init` (or open a new shell) to pick up the updated function.
+
 ## [0.4.0] - 2026-10-11
 
 Three new ways to get to work: switch to any branch wherever it lives, open a
