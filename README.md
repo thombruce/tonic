@@ -313,6 +313,10 @@ default_branch = "develop"
 # flag if you only want it occasionally.
 fetch = true
 
+# tmux mode: inside tmux, moving to a worktree switches to its own session
+# (created on first visit) instead of cd'ing, and `rm` kills it. See below.
+tmux = true
+
 # Per-pattern transfer mode for entries listed in .worktreeinclude.
 # Default mode is "copy".
 [[include]]
@@ -339,27 +343,20 @@ event = "pre_remove"
 run = "dropdb tonic_{branch}"
 ```
 
-#### Recipe: a tmux session per worktree
+#### tmux mode
 
-Hooks can give each worktree its own detached tmux session, named after the
-worktree folder (`.` and `:` become `_`, since tmux treats them as target
-separators):
+Set `tmux = true` to give each worktree its own tmux session. Inside tmux,
+anything that would `cd` you to a worktree (`add`, `cd`, `checkout`,
+`up`/`down`/`top`/`bottom`, `add --pr`) switches to that worktree's session
+instead, creating it on first visit. Sessions are named after the worktree
+folder (`.` and `:` become `_`). `rm` kills the worktree's session; if you're
+in it, tonic switches you to the parent or trunk worktree's session first.
 
-```toml
-[[hooks]]
-event = "post_create"
-run = 'tmux new-session -d -s "$(basename "{worktree_path}" | tr .: __)" -c "{worktree_path}"'
-
-[[hooks]]
-event = "pre_remove"
-run = 'n=$(basename "{worktree_path}" | tr .: __); [ -n "$TMUX_PANE" ] && [ "$(tmux display -p -t "$TMUX_PANE" "#{session_name}")" = "$n" ] || tmux kill-session -t "=$n" 2>/dev/null || true'
-```
-
-Switch with `tmux switch-client -t '=<name>'` (or your session picker). The
-`pre_remove` hook skips the session you're in, because killing it would kill
-`tonic rm` partway through. Detach or switch away first, or kill that session
-by hand afterwards. Built-in switching on `cd`/nav and a safe `rm` of the
-current session are tracked in #125.
+tonic keeps no record of sessions: a worktree's session is the one started in
+its folder, whatever it's called, so renamed sessions and worktrees made with
+plain git work too. Outside tmux, tonic `cd`s as usual and creates no sessions
+(`rm` still cleans up). Window and pane layouts are up to you, e.g. in a
+`post_create` hook.
 
 ### `.worktreeinclude`
 

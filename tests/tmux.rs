@@ -1,0 +1,198 @@
+//! tmux mode (#125): a session per worktree, switched to by tonic's lateral
+//! moves. Driven against a real tmux server on a private socket, through a shim
+//! on PATH that logs every call and fakes `switch-client` (tests have no
+//! attached client to switch). Skipped when tmux isn't installed.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::string_slice
+)]
+
+mod common;
+use common::{Scratch, stderr, stdout};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+struct Tmux {
+    s: Scratch,
+    real: String,
+    /// Kept short: a unix socket path is capped at ~108 bytes.
+    sock: PathBuf,
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl Tmux {
+    /// A repo with tmux mode on, or `None` (skip) without tmux installed.
+    fn new() -> Option<Self> {
+        let which = Command::new("sh")
+            .args(["-c", "command -v tmux"])
+            .output()
+            .unwrap();
+        if !which.status.success() {
+            eprintln!("tmux not installed; skipping");
+            return None;
+        }
+        let real = String::from_utf8(which.stdout).unwrap().trim().to_string();
+        let s = Scratch::new();
+        std::fs::write(s.repo.join(".git/tonic.toml"), "tmux = true\n").unwrap();
+        let sock = PathBuf::from(format!(
+            "/tmp/tonic-t{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin = s.root_join("fakebin");
+        std::fs::create_dir(&bin).unwrap();
+        let shim = bin.join("tmux");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> \"$TMUX_LOG\"\n[ \"$1\" = switch-client ] && exit 0\nexec {real} -S {} \"$@\"\n",
+                sock.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = s.root_join("tmux.log");
+        let t = Tmux {
+            s,
+            real,
+            sock,
+            bin,
+            log,
+        };
+        t.cmd(&["new-session", "-d", "-s", "keepalive"]); // a server to talk to
+        Some(t)
+    }
+
+    /// Real tmux on the private server; returns trimmed stdout.
+    fn cmd(&self, args: &[&str]) -> String {
+        let out = Command::new(&self.real)
+            .arg("-S")
+            .arg(&self.sock)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// `name start-dir` of every session, sorted.
+    fn sessions(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .cmd(&["list-sessions", "-F", "#{session_name} #{session_path}"])
+            .lines()
+            .map(String::from)
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn has_session_at(&self, name: &str, dir: &Path) -> bool {
+        self.sessions()
+            .contains(&format!("{name} {}", dir.display()))
+    }
+
+    /// A new session started in `dir`; returns its pane id (for `$TMUX_PANE`).
+    fn session(&self, name: &str, dir: &Path) -> String {
+        self.cmd(&["new-session", "-d", "-s", name, "-c", dir.to_str().unwrap()]);
+        self.cmd(&["display", "-p", "-t", &format!("={name}:"), "#{pane_id}"])
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Run tonic in `dir`, inside tmux (in `pane`) or outside (`None`).
+    fn tonic(&self, dir: &Path, args: &[&str], pane: Option<&str>) -> Output {
+        let path = format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap());
+        let tmux_env = format!("{},1,0", self.sock.display());
+        let log = self.log.to_str().unwrap();
+        let mut env = vec![("PATH", path.as_str()), ("TMUX_LOG", log)];
+        if let Some(p) = pane {
+            env.extend([("TMUX", tmux_env.as_str()), ("TMUX_PANE", p)]);
+        }
+        let out = self.s.tonic_env(dir, args, &env);
+        assert!(out.status.success(), "tonic {args:?}: {}", stderr(&out));
+        out
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        self.cmd(&["kill-server"]);
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+#[test]
+fn add_inside_tmux_switches_to_a_new_session_instead_of_printing() {
+    let Some(t) = Tmux::new() else { return };
+    let pane = t.cmd(&["display", "-p", "-t", "=keepalive:", "#{pane_id}"]);
+    let out = t.tonic(&t.s.repo, &["add", "-b", "feat/v1.2"], Some(&pane));
+    assert_eq!(stdout(&out), "", "a switch prints no path to cd to");
+    // named after the worktree dir, `.` sanitized; found by its start dir
+    assert!(t.has_session_at("repo-feat-v1_2", &t.s.wt("feat/v1.2")));
+    assert!(t.log().contains("switch-client -t $"), "{}", t.log());
+
+    // arriving again reuses it, even under another name (found by dir)
+    t.cmd(&["rename-session", "-t", "=repo-feat-v1_2", "renamed"]);
+    let out = t.tonic(&t.s.repo, &["cd", "feat/v1.2"], Some(&pane));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(t.sessions().len(), 2, "{:?}", t.sessions());
+}
+
+#[test]
+fn outside_tmux_or_mode_off_prints_the_path() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], None);
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    assert_eq!(t.sessions().len(), 1, "no session made outside tmux");
+
+    std::fs::write(t.s.repo.join(".git/tonic.toml"), "").unwrap();
+    let pane = t.cmd(&["display", "-p", "-t", "=keepalive:", "#{pane_id}"]);
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(&pane));
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    assert_eq!(t.log(), "", "mode off never calls tmux");
+}
+
+#[test]
+fn rm_kills_the_worktree_session_inside_or_outside_tmux() {
+    let Some(t) = Tmux::new() else { return };
+    for b in ["a", "b"] {
+        t.tonic(&t.s.repo, &["add", "-b", b], None);
+        t.session(&format!("repo-{b}"), &t.s.wt(b));
+    }
+    t.tonic(&t.s.repo, &["rm", "a"], None);
+    assert!(!t.has_session_at("repo-a", &t.s.wt("a")));
+
+    let pane = t.cmd(&["display", "-p", "-t", "=keepalive:", "#{pane_id}"]);
+    let out = t.tonic(&t.s.repo, &["rm", "b"], Some(&pane));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(t.sessions().len(), 1, "{:?}", t.sessions());
+}
+
+#[test]
+fn rm_of_your_own_session_switches_away_then_kills_it() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    let pane = t.session("repo-feat", &t.s.wt("feat"));
+
+    let out = t.tonic(&t.s.wt("feat"), &["rm", "feat"], Some(&pane));
+    assert_eq!(stdout(&out), "", "{}", stderr(&out));
+    assert!(!t.s.wt("feat").exists());
+    // switched to the trunk worktree's session (created), then killed ours
+    assert!(t.has_session_at("repo", &t.s.repo), "{:?}", t.sessions());
+    assert!(!t.sessions().iter().any(|s| s.starts_with("repo-feat ")));
+    let log = t.log();
+    let switch = log.find("switch-client").unwrap();
+    let kill = log.find("kill-session").unwrap();
+    assert!(switch < kill, "switch before kill:\n{log}");
+}
