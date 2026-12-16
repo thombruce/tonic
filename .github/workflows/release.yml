@@ -81,19 +81,46 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [setup, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
+      # The notes are this version's CHANGELOG.md section. Without one (the
+      # CHANGELOG wasn't updated before tagging), warn and fall back to
+      # GitHub's generated notes rather than fail after crates.io has published.
+      - name: Release notes from CHANGELOG
+        id: notes
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          # Lines after "## [$VERSION]" up to the next heading or the link refs at
+          # the bottom; blank lines are held back so none lead or trail.
+          awk -v h="## [$VERSION]" '
+            index($0, h) == 1 { f = 1; next }
+            /^## \[/ || /^\[[^]]+\]: / { f = 0 }
+            !f { next }
+            /^$/ { if (seen) held++; next }
+            { while (held > 0) { print ""; held-- } print; seen = 1 }
+          ' CHANGELOG.md > notes.md
+          if [ -s notes.md ]; then
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No CHANGELOG.md section for $VERSION; using generated release notes"
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
-          generate_release_notes: true
+          body_path: notes.md
+          generate_release_notes: ${{ steps.notes.outputs.generate }}
 
   publish-crate:
     name: Publish to crates.io
