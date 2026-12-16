@@ -9,6 +9,12 @@ Releases before 0.4.0 are described in the
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+tmux mode: give each worktree its own tmux session, and let tonic switch
+between them as you move around. Plus a fix for `rm -d` leaving you in a
+deleted folder.
+
 ### Added
 
 **tmux mode** (`tmux = true`): a tmux session per worktree (#125).
@@ -87,5 +93,6 @@ building an old version beside your current work.
   - Removing the worktree you're in never sends you to a missing folder or to
     the worktree being removed.
 
-[Unreleased]: https://github.com/thombruce/tonic/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/thombruce/tonic/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/thombruce/tonic/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/thombruce/tonic/compare/v0.3.1...v0.4.0
