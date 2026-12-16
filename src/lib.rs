@@ -952,9 +952,13 @@ pub fn rm(branch: &str, force: bool, delete_branch: bool) -> Result<()> {
 
     // tmux mode (#125): the sessions started in this worktree, killed after
     // removal. Found before removal, while the path still canonicalizes. If
-    // we're in one of them, we must switch away first (see below).
-    let doomed = if cfg.tmux == Some(true) {
-        tmux_sessions_at(&path)
+    // we're in one of them, we must switch away first (see below). Inside tmux
+    // without $TMUX_PANE we can't tell which session is ours, and killing it
+    // unawares would take this process down mid-rm — so leave them all.
+    let pane_unknown =
+        std::env::var_os("TMUX").is_some() && std::env::var_os("TMUX_PANE").is_none();
+    let doomed = if cfg.tmux == Some(true) && !pane_unknown {
+        tmux_sessions_at(&tmux_sessions(), &path)
     } else {
         Vec::new()
     };
@@ -988,6 +992,12 @@ pub fn rm(branch: &str, force: bool, delete_branch: bool) -> Result<()> {
     args.push(&path_str);
     git_run(&repo.main, &args)?;
 
+    // The other doomed sessions go now, before the branch delete can fail and
+    // return early. Ours stays until we've switched away (below).
+    for id in doomed.iter().filter(|s| Some(*s) != own.as_ref()) {
+        let _ = tmux_capture(&["kill-session", "-t", id]);
+    }
+
     if delete_branch {
         // -d refuses unmerged branches; -f opts into -D's force delete.
         let flag = if force { "-D" } else { "-d" };
@@ -1014,15 +1024,19 @@ pub fn rm(branch: &str, force: bool, delete_branch: bool) -> Result<()> {
     );
     // If we just deleted the worktree we were in, print a path on stdout so the
     // shell integration can `cd` there instead of being stranded in a deleted dir
-    // (#29) — the parent worktree if stacked, else the trunk (#42). In tmux mode,
-    // switch to that worktree's session instead (#125).
-    let switched = return_path.is_some_and(|p| arrive(&cfg, &p));
+    // (#29) — the parent worktree if stacked, else the trunk (#42). If our tmux
+    // session is doomed, switch to that worktree's session instead (#125); a
+    // pane in a surviving session still needs the cd.
+    let switched = own.is_some() && return_path.as_deref().is_some_and(tmux_switch);
+    if removing_current
+        && !switched
+        && let Some(p) = &return_path
+    {
+        println!("{}", p.display());
+    }
 
     // Kill our own session last, and only once we've switched away: it takes
     // this process (and, otherwise, your terminal) down with it.
-    for id in doomed.iter().filter(|s| Some(*s) != own.as_ref()) {
-        let _ = tmux_capture(&["kill-session", "-t", id]);
-    }
     if let Some(id) = &own {
         if switched {
             let _ = tmux_capture(&["kill-session", "-t", id]);
@@ -2043,7 +2057,8 @@ fn format_upstream(ahead: Option<usize>, behind: Option<usize>) -> String {
 // ---------------------------------------------------------------------------
 
 /// Print the path of the worktree checked out for `branch` to stdout, for use
-/// as `cd "$(tonic cd <branch>)"` (see `shell_init`).
+/// as `cd "$(tonic cd <branch>)"` (see `shell_init`) — or, in tmux mode inside
+/// tmux, switch to its session and print nothing (#125).
 pub fn cd(branch: &str) -> Result<()> {
     let repo = Repo::discover()?;
     let cfg = Config::load(&repo)?;
@@ -2277,8 +2292,9 @@ pub fn checkout(branch: &str, remote: Option<&str>) -> Result<()> {
     goto(&repo, &cfg, &worktrees, branch, remote)
 }
 
-/// Move to `branch`, cd-or-checkout: if it has a worktree, print its path so the
-/// shell wrapper cd's there (lateral); otherwise `git checkout` it in place in
+/// Move to `branch`, cd-or-checkout: if it has a worktree, go there via `arrive`
+/// (print its path for the shell wrapper to cd to, or switch tmux session in
+/// tmux mode — lateral); otherwise `git checkout` it in place in
 /// the current worktree (vertical). A branch that exists only on a remote is
 /// created locally tracking it (`remote` disambiguates, as for `add`).
 fn goto(
@@ -2296,7 +2312,8 @@ fn goto(
         // not an in-place fallback: git refuses a branch held by a missing worktree
         ensure_present(&w.path, branch)?;
         eprintln!("{check} {branch}: switched to its worktree");
-        // stdout path only in the cd case — the wrapper cd's when it's non-empty.
+        // stdout path only in the cd case (and not after a tmux switch) — the
+        // wrapper cd's when it's non-empty.
         arrive(cfg, &w.path);
     } else {
         // A local branch, or one a remote has (#108: created tracking it, the
@@ -2360,7 +2377,8 @@ fn shell_wrapper(shell: &str) -> Option<&'static str> {
 
 // add/cd (and rm when it removes the current worktree) print a path on stdout
 // (status is on stderr), so the wrapper captures stdout and cd's when non-empty;
-// everything else passes through. rm/remove usually print nothing → no cd.
+// everything else passes through. rm/remove usually print nothing → no cd, and
+// nor does a tmux-mode switch (#125), which moves the client instead.
 // Uses `local`, so this is bash/zsh only — not portable to a pure POSIX sh.
 const BASH_ZSH_WRAPPER: &str = r#"tonic() {
     case "$1" in
@@ -2602,30 +2620,37 @@ fn run_hooks(
 // found whatever it's called, and a worktree made with plain git gets one
 // lazily on first arrival. tonic stores nothing.
 
-/// tmux mode is on and we're inside tmux, so there's a client to switch.
+/// tmux mode is on and we're in a tmux pane, so there's a client to switch.
+/// `$TMUX_PANE` (not just `$TMUX`) pins which session is ours.
 fn tmux_active(cfg: &Config) -> bool {
-    cfg.tmux == Some(true) && std::env::var_os("TMUX").is_some()
+    cfg.tmux == Some(true) && std::env::var_os("TMUX_PANE").is_some()
 }
 
 /// Take the user to the worktree at `path`: in tmux mode inside tmux, switch
 /// the client to its session (creating it if needed); otherwise, or if that
 /// fails, print the path for the shell wrapper to cd to. A switch prints
-/// nothing, so the old pane stays put in its own worktree. Returns whether it
-/// switched.
-fn arrive(cfg: &Config, path: &Path) -> bool {
-    if tmux_active(cfg) {
-        match tmux_session_for(path)
-            .and_then(|id| tmux_capture(&["switch-client", "-t", &id]).map(drop))
-        {
-            Ok(()) => return true,
-            Err(e) => eprintln!(
-                "{} tmux: {e:#} — printing the path instead",
+/// nothing, so the old pane stays put in its own worktree.
+fn arrive(cfg: &Config, path: &Path) {
+    if !(tmux_active(cfg) && tmux_switch(path)) {
+        println!("{}", path.display());
+    }
+}
+
+/// Switch the client to the session for the worktree at `path`, creating it
+/// if needed. A failure warns and returns false.
+fn tmux_switch(path: &Path) -> bool {
+    match tmux_session_for(path)
+        .and_then(|id| tmux_capture(&["switch-client", "-t", &id]).map(drop))
+    {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "{} tmux: {e:#}",
                 "!".if_supports_color(Stream::Stderr, |t| t.yellow())
-            ),
+            );
+            false
         }
     }
-    println!("{}", path.display());
-    false
 }
 
 /// `(id, name, start dir)` of every session; empty when no server is running.
@@ -2644,14 +2669,14 @@ fn tmux_sessions() -> Vec<(String, String, PathBuf)> {
         .collect()
 }
 
-/// Ids of the sessions started in `path`.
-fn tmux_sessions_at(path: &Path) -> Vec<String> {
+/// Ids of the `sessions` started in `path`.
+fn tmux_sessions_at(sessions: &[(String, String, PathBuf)], path: &Path) -> Vec<String> {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let target = canon(path);
-    tmux_sessions()
-        .into_iter()
+    sessions
+        .iter()
         .filter(|(_, _, p)| canon(p) == target)
-        .map(|(id, _, _)| id)
+        .map(|(id, _, _)| id.clone())
         .collect()
 }
 
@@ -2659,13 +2684,14 @@ fn tmux_sessions_at(path: &Path) -> Vec<String> {
 /// Named after the worktree dir; if another session already has that name
 /// (e.g. same-named worktrees of two repos), tmux numbers it instead.
 fn tmux_session_for(path: &Path) -> Result<String> {
-    if let Some(id) = tmux_sessions_at(path).into_iter().next() {
+    let sessions = tmux_sessions();
+    if let Some(id) = tmux_sessions_at(&sessions, path).into_iter().next() {
         return Ok(id);
     }
     let name = session_name(path);
     let dir = path.to_string_lossy();
     let mut args = vec!["new-session", "-d", "-P", "-F", "#{session_id}", "-c", &dir];
-    if !tmux_sessions().iter().any(|(_, n, _)| *n == name) {
+    if !sessions.iter().any(|(_, n, _)| *n == name) {
         args.extend(["-s", &name]);
     }
     tmux_capture(&args)
@@ -2679,17 +2705,13 @@ fn session_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The id of the session this process runs in. `$TMUX_PANE` pins it to our
-/// pane: a bare `display` reports the client's *current* session, which may be
-/// another one.
+/// The id of the session this process runs in, via `$TMUX_PANE` (a bare
+/// `display` reports the client's *current* session, which may be another).
 fn current_tmux_session() -> Option<String> {
-    let pane = std::env::var("TMUX_PANE").ok();
-    let mut args = vec!["display", "-p"];
-    if let Some(p) = pane.as_deref() {
-        args.extend(["-t", p]);
-    }
-    args.push("#{session_id}");
-    tmux_capture(&args).ok().filter(|s| !s.is_empty())
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    tmux_capture(&["display", "-p", "-t", &pane, "#{session_id}"])
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// Run tmux and return its trimmed stdout; its stderr becomes the error.

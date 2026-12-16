@@ -109,16 +109,25 @@ impl Tmux {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Run tonic in `dir`, inside tmux (in `pane`) or outside (`None`).
-    fn tonic(&self, dir: &Path, args: &[&str], pane: Option<&str>) -> Output {
+    /// Run tonic in `dir`, inside tmux (in `pane`) or outside (`None`);
+    /// `Some("")` is inside tmux with no `$TMUX_PANE`.
+    fn run(&self, dir: &Path, args: &[&str], pane: Option<&str>) -> Output {
         let path = format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap());
         let tmux_env = format!("{},1,0", self.sock.display());
         let log = self.log.to_str().unwrap();
         let mut env = vec![("PATH", path.as_str()), ("TMUX_LOG", log)];
         if let Some(p) = pane {
-            env.extend([("TMUX", tmux_env.as_str()), ("TMUX_PANE", p)]);
+            env.push(("TMUX", tmux_env.as_str()));
+            if !p.is_empty() {
+                env.push(("TMUX_PANE", p));
+            }
         }
-        let out = self.s.tonic_env(dir, args, &env);
+        self.s.tonic_env(dir, args, &env)
+    }
+
+    /// `run`, asserting success.
+    fn tonic(&self, dir: &Path, args: &[&str], pane: Option<&str>) -> Output {
+        let out = self.run(dir, args, pane);
         assert!(out.status.success(), "tonic {args:?}: {}", stderr(&out));
         out
     }
@@ -195,4 +204,63 @@ fn rm_of_your_own_session_switches_away_then_kills_it() {
     let switch = log.find("switch-client").unwrap();
     let kill = log.find("kill-session").unwrap();
     assert!(switch < kill, "switch before kill:\n{log}");
+}
+
+#[test]
+fn rm_of_the_current_worktree_from_a_surviving_session_still_prints_the_path() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    // the pane's session started in the trunk, but the pane is cd'd into feat
+    let pane = t.session("repo", &t.s.repo);
+
+    let out = t.tonic(&t.s.wt("feat"), &["rm", "feat"], Some(&pane));
+    assert_eq!(
+        stdout(&out).trim(),
+        t.s.repo.to_str().unwrap(),
+        "cd out of the deleted dir"
+    );
+    assert!(!t.log().contains("switch-client"), "{}", t.log());
+}
+
+#[test]
+fn rm_whose_branch_delete_fails_keeps_your_own_session() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.s.commit_in(&t.s.wt("feat"), "f1"); // unmerged → `branch -d` refuses
+    let pane = t.session("repo-feat", &t.s.wt("feat"));
+    t.cmd(&[
+        "new-session",
+        "-d",
+        "-s",
+        "extra",
+        "-c",
+        t.s.wt("feat").to_str().unwrap(),
+    ]);
+
+    let out = t.run(&t.s.wt("feat"), &["rm", "-d", "feat"], Some(&pane));
+    assert!(!out.status.success());
+    assert!(!t.s.wt("feat").exists(), "the worktree itself was removed");
+    // the other session went; ours stays (no switch), so you see the error
+    let names: Vec<String> = t
+        .sessions()
+        .iter()
+        .map(|s| s.split(' ').next().unwrap().into())
+        .collect();
+    assert_eq!(names, ["keepalive", "repo-feat"]);
+    assert!(!t.log().contains("switch-client"), "{}", t.log());
+}
+
+#[test]
+fn inside_tmux_without_a_pane_id_neither_switches_nor_kills() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.session("repo-feat", &t.s.wt("feat"));
+
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(""));
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    t.tonic(&t.s.repo, &["rm", "feat"], Some(""));
+    assert!(
+        t.sessions().iter().any(|s| s.starts_with("repo-feat ")),
+        "can't tell which is ours, so none killed"
+    );
 }
