@@ -19,6 +19,13 @@ Releases before 0.4.0 are described in the
   the parent or trunk worktree's session first.
 - A worktree's session is found by the folder it started in, not its name.
 
+### Fixed
+
+- `tonic rm -d` from inside the worktree being removed no longer leaves you in
+  the deleted folder when git refuses to delete an unmerged branch: the shell
+  integration now `cd`s you out and still reports the error. Re-run
+  `tonic shell-init` (or open a new shell) to pick up the updated function.
+
 ## [0.4.0] - 2026-10-11
 
 Three new ways to get to work: switch to any branch wherever it lives, open a
