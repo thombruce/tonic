@@ -1037,11 +1037,13 @@ pub fn rm(branch: &str, force: bool, delete_branch: bool) -> Result<()> {
     // session is doomed, switch to that worktree's session instead (#125); a
     // pane in a surviving session still needs the cd. After a failed branch
     // delete, stay put (cd'd out) so you see the error where you ran rm.
+    // Only if *every* viewer moved: one left behind would be detached when we
+    // kill the session, and the pane it's watching still needs the cd.
     let switched = deleted.is_ok()
         && own
             .as_deref()
             .zip(return_path.as_deref())
-            .is_some_and(|(o, p)| tmux_switch(o, p));
+            .is_some_and(|(o, p)| tmux_switch(o, p) == Moved::All);
     if removing_current
         && !switched
         && let Some(p) = &return_path
@@ -2392,7 +2394,9 @@ fn shell_wrapper(shell: &str) -> Option<&'static str> {
 // add/cd (and rm when it removes the current worktree) print a path on stdout
 // (status is on stderr), so the wrapper captures stdout and cd's when non-empty
 // — even on failure: `rm -d` can remove your worktree, then fail the branch
-// delete, and still needs to get you out. Everything else passes through. rm/remove usually print nothing → no cd, and
+// delete, and still needs to get you out. A failed cd fails the call (so
+// `tonic cd x && make` can't run in the wrong dir); otherwise tonic's status
+// passes through. Everything else passes through. rm/remove usually print nothing → no cd, and
 // nor does a tmux-mode switch (#125), which moves the client instead.
 // Uses `local`, so this is bash/zsh only — not portable to a pure POSIX sh.
 const BASH_ZSH_WRAPPER: &str = r#"tonic() {
@@ -2405,7 +2409,9 @@ const BASH_ZSH_WRAPPER: &str = r#"tonic() {
             local __tonic_dir __tonic_rc
             __tonic_dir="$(command tonic "$@")"
             __tonic_rc=$?
-            [ -n "$__tonic_dir" ] && cd "$__tonic_dir"
+            if [ -n "$__tonic_dir" ]; then
+                cd "$__tonic_dir" || return
+            fi
             return $__tonic_rc
             ;;
         *)
@@ -2425,7 +2431,9 @@ const FISH_WRAPPER: &str = r#"function tonic
             end
             set -l __tonic_dir (command tonic $argv)
             set -l __tonic_rc $status
-            test -n "$__tonic_dir"; and cd $__tonic_dir
+            if test -n "$__tonic_dir"
+                cd $__tonic_dir; or return
+            end
             return $__tonic_rc
         case '*'
             command tonic $argv
@@ -2671,42 +2679,59 @@ fn tmux_here() -> TmuxHere {
 /// fails, print the path for the shell wrapper to cd to. A switch prints
 /// nothing, so the old pane stays put in its own worktree.
 fn arrive(cfg: &Config, path: &Path) {
+    // Any viewer moving counts: printing too would cd the old session's pane
+    // into another worktree.
     let switched = cfg.tmux == Some(true)
-        && matches!(tmux_here(), TmuxHere::In(own) if tmux_switch(&own, path));
+        && matches!(tmux_here(), TmuxHere::In(own) if tmux_switch(&own, path) != Moved::None);
     if !switched {
         println!("{}", path.display());
     }
 }
 
+/// How many of the clients viewing our session `tmux_switch` moved.
+#[derive(PartialEq)]
+enum Moved {
+    None,
+    Partial,
+    All,
+}
+
 /// Switch the clients viewing our session (`own`) to the session for the
 /// worktree at `path`, creating it if needed. Each client is named with `-c`:
 /// without it, tmux picks one, and from a session nobody is viewing that moves
-/// some other terminal. Returns whether any client moved (failures warn): with
-/// no viewer there's no one to move, and once one has moved, printing a path
-/// as well would move that user twice.
-fn tmux_switch(own: &str, path: &Path) -> bool {
-    let target = || -> Result<(String, String)> {
-        let clients = tmux_capture(&["list-clients", "-t", own, "-F", "#{client_name}"])?;
-        if clients.is_empty() {
-            return Ok((clients, String::new()));
-        }
-        Ok((clients, tmux_session_for(path)?))
-    };
-    let (clients, id) = match target() {
-        Ok(t) => t,
+/// some other terminal. Failures warn. `None` with no viewer (no one to move)
+/// or when the target *is* our session (the pane may have cd'd elsewhere, so
+/// it needs the path instead).
+fn tmux_switch(own: &str, path: &Path) -> Moved {
+    let clients = match tmux_capture(&["list-clients", "-t", own, "-F", "#{client_name}"]) {
+        Ok(c) if !c.is_empty() => c,
+        Ok(_) => return Moved::None,
         Err(e) => {
             tmux_warn(&e);
-            return false;
+            return Moved::None;
         }
     };
-    let mut moved = false;
-    for c in clients.lines() {
-        match tmux_capture(&["switch-client", "-c", c, "-t", &id]) {
-            Ok(_) => moved = true,
-            Err(e) => tmux_warn(&e),
+    let id = match tmux_session_for(path) {
+        Ok(id) if id != own => id,
+        Ok(_) => return Moved::None,
+        Err(e) => {
+            tmux_warn(&e);
+            return Moved::None;
         }
+    };
+    let (mut any, mut all) = (false, true);
+    for c in clients.lines() {
+        let ok = tmux_capture(&["switch-client", "-c", c, "-t", &id])
+            .map_err(|e| tmux_warn(&e))
+            .is_ok();
+        any |= ok;
+        all &= ok;
     }
-    moved
+    match (any, all) {
+        (true, true) => Moved::All,
+        (true, false) => Moved::Partial,
+        _ => Moved::None,
+    }
 }
 
 fn tmux_warn(e: &anyhow::Error) {

@@ -338,3 +338,33 @@ fn a_kept_session_is_always_reported() {
         stderr(&out)
     );
 }
+
+#[test]
+fn going_to_your_own_session_prints_the_path() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    // our session started in feat, but the pane has cd'd to the trunk
+    let pane = t.session("repo-feat", &t.s.wt("feat"));
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(&pane));
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    assert!(!t.log().contains("switch-client"), "{}", t.log());
+}
+
+#[test]
+fn rm_keeps_your_session_unless_every_viewer_moved() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    let pane = t.session("repo-feat", &t.s.wt("feat"));
+    t.broken_client();
+
+    let out = t.tonic(&t.s.wt("feat"), &["rm", "feat"], Some(&pane));
+    assert!(t.log().contains("switch-client -c fake"), "{}", t.log());
+    // the broken viewer stayed, so the session stays and the pane gets the cd
+    assert!(t.sessions().iter().any(|s| s.starts_with("repo-feat ")));
+    assert_eq!(stdout(&out).trim(), t.s.repo.to_str().unwrap());
+    assert!(
+        stderr(&out).contains("kept this tmux session"),
+        "{}",
+        stderr(&out)
+    );
+}
