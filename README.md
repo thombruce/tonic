@@ -339,6 +339,28 @@ event = "pre_remove"
 run = "dropdb tonic_{branch}"
 ```
 
+#### Recipe: a tmux session per worktree
+
+Hooks can give each worktree its own detached tmux session, named after the
+worktree folder (`.` and `:` become `_`, since tmux treats them as target
+separators):
+
+```toml
+[[hooks]]
+event = "post_create"
+run = 'tmux new-session -d -s "$(basename "{worktree_path}" | tr .: __)" -c "{worktree_path}"'
+
+[[hooks]]
+event = "pre_remove"
+run = 'n=$(basename "{worktree_path}" | tr .: __); [ -n "$TMUX_PANE" ] && [ "$(tmux display -p -t "$TMUX_PANE" "#{session_name}")" = "$n" ] || tmux kill-session -t "=$n" 2>/dev/null || true'
+```
+
+Switch with `tmux switch-client -t '=<name>'` (or your session picker). The
+`pre_remove` hook skips the session you're in, because killing it would kill
+`tonic rm` partway through. Detach or switch away first, or kill that session
+by hand afterwards. Built-in switching on `cd`/nav and a safe `rm` of the
+current session are tracked in #125.
+
 ### `.worktreeinclude`
 
 One glob per line (relative to the repo root; `#` comments allowed). These are
