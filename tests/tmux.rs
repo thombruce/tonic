@@ -2,7 +2,8 @@
 //! moves. Driven against a real tmux server on a private socket, through a shim
 //! on PATH that logs every call and fakes the client side (tests have no
 //! attached client): `list-clients` reports one viewer, `fake` (none once
-//! `no_client()` is called), and `switch-client` is a no-op. Skipped when tmux
+//! `no_client()` is called, plus a `broken` one after `broken_client()`), and
+//! `switch-client` is a no-op (that fails for `broken`). Skipped when tmux
 //! isn't installed.
 #![allow(
     clippy::unwrap_used,
@@ -56,7 +57,7 @@ impl Tmux {
         std::fs::write(
             &shim,
             format!(
-                "#!/bin/sh\necho \"$*\" >> \"$TMUX_LOG\"\ncase \"$1\" in\n  switch-client) exit 0 ;;\n  list-clients) [ -e \"$TMUX_LOG.noclient\" ] || echo fake; exit 0 ;;\nesac\nexec {real} -S {} \"$@\"\n",
+                "#!/bin/sh\necho \"$*\" >> \"$TMUX_LOG\"\ncase \"$1\" in\n  switch-client) [ \"$3\" = broken ] && exit 1; exit 0 ;;\n  list-clients) [ -e \"$TMUX_LOG.noclient\" ] || echo fake; [ -e \"$TMUX_LOG.broken\" ] && echo broken; exit 0 ;;\nesac\nexec {real} -S {} \"$@\"\n",
                 sock.display()
             ),
         )
@@ -110,6 +111,11 @@ impl Tmux {
     /// From now on, no client is viewing any session.
     fn no_client(&self) {
         std::fs::write(format!("{}.noclient", self.log.display()), "").unwrap();
+    }
+
+    /// From now on, a second client views every session, and switching it fails.
+    fn broken_client(&self) {
+        std::fs::write(format!("{}.broken", self.log.display()), "").unwrap();
     }
 
     fn log(&self) -> String {
@@ -287,4 +293,48 @@ fn a_session_nobody_is_viewing_moves_no_client() {
     let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(&pane));
     assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
     assert!(!t.log().contains("switch-client"), "{}", t.log());
+}
+
+#[test]
+fn a_stale_pane_id_neither_switches_nor_kills() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.session("repo-feat", &t.s.wt("feat"));
+
+    // $TMUX and $TMUX_PANE set, but the server doesn't know the pane
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some("%999"));
+    assert_eq!(stdout(&out).trim(), t.s.wt("feat").to_str().unwrap());
+    t.tonic(&t.s.repo, &["rm", "feat"], Some("%999"));
+    assert!(
+        t.sessions().iter().any(|s| s.starts_with("repo-feat ")),
+        "can't tell which is ours, so none killed"
+    );
+}
+
+#[test]
+fn one_client_moving_counts_as_switched() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.broken_client();
+    let pane = t.cmd(&["display", "-p", "-t", "=keepalive:", "#{pane_id}"]);
+    let out = t.tonic(&t.s.repo, &["cd", "feat"], Some(&pane));
+    assert_eq!(stdout(&out), "", "a moved client mustn't also be cd'd");
+    assert!(stderr(&out).contains("broken"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_kept_session_is_always_reported() {
+    let Some(t) = Tmux::new() else { return };
+    t.tonic(&t.s.repo, &["add", "-b", "feat"], None);
+    t.s.commit_in(&t.s.wt("feat"), "f1"); // unmerged → `branch -d` refuses
+    let pane = t.session("repo-feat", &t.s.wt("feat"));
+
+    // our session started in feat, but the pane has moved to the trunk
+    let out = t.run(&t.s.repo, &["rm", "-d", "feat"], Some(&pane));
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("kept this tmux session"),
+        "{}",
+        stderr(&out)
+    );
 }

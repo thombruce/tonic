@@ -261,7 +261,11 @@ fn shell_wrapper_cds_out_even_when_rm_fails_after_removing() {
         let o = stdout(&out);
         assert!(o.contains("rc=1 "), "{shell}: {o}{}", stderr(&out));
         assert!(
-            o.contains(&format!("pwd={}\n", s.repo.display())),
+            o.contains(&format!(
+                "pwd={}\n",
+                // tonic prints git's real path (/private/var/… on macOS)
+                std::fs::canonicalize(&s.repo).unwrap().display()
+            )),
             "{shell}: {o}"
         );
     }
